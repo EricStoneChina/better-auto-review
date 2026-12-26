@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
+import { setImmediate as tick } from 'node:timers/promises'
 
 import { apply, Config } from '../lib/index.js'
 
@@ -348,6 +350,84 @@ test('serves repeated identical escalations from the verdict cache', async () =>
   assert.equal(llmCalls(), 1)
 })
 
+test('cache follows effective provider, model, effort and reviewer mode, including live references', async () => {
+  const selected = { provider: 'p', model: 'm', reasoningEffort: 'medium' }
+  const refs = {}
+  const config = { verdictCacheTtlMs: 60000, reviewerSubagent: false }
+  for (const key of ['reviewerProvider', 'reviewerModel', 'reviewerReasoningEffort']) {
+    config[key] = { get: () => refs[key] }
+  }
+  const { pre, llmCalls, session, ctx } = setup('{"decision":"allow"}', config)
+  let serial = 0
+  async function expectCount(count) {
+    for (let n = 0; n < 2; n++) {
+      const exec = makeExec(session, ESCALATION_ARGS, 'model-' + (++serial), selected)
+      assert.equal((await pre(exec, allowNext)).kind, 'allow')
+    }
+    assert.equal(llmCalls(), count)
+  }
+  await expectCount(1)
+  selected.model = 'm2'
+  await expectCount(2)
+  selected.reasoningEffort = 'high'
+  await expectCount(3)
+  selected.provider = 'p2'
+  await expectCount(4)
+  Object.assign(refs, { reviewerProvider: 'p2', reviewerModel: 'm2', reviewerReasoningEffort: 'high' })
+  await expectCount(4) // same effective route
+  refs.reviewerModel = 'dedicated'
+  await expectCount(5)
+  refs.reviewerReasoningEffort = 'low'
+  await expectCount(6)
+  refs.reviewerProvider = 'p3'
+  await expectCount(7)
+  config.reviewerSubagent = true
+  await expectCount(8)
+  config.reviewerSubagentProvider = 'other'
+  await expectCount(9)
+  const last = ctx.log.filter(([kind]) => kind === 'llm').at(-1)[3]
+  assert.deepEqual([last.provider, last.model, last.reasoningEffort], ['p3', 'dedicated', 'low'])
+  refs.reviewerModel = ''
+  assert.equal((await pre(makeExec(session, ESCALATION_ARGS), allowNext)).info.code, 'AUTO_REVIEW_FAILED')
+})
+
+test('an old route completing late cannot replace the current route verdict or change fallback model', async () => {
+  const gate = Promise.withResolvers()
+  const calls = []
+  const config = { reviewerModel: 'old', reviewerProvider: 'provider', verdictCacheTtlMs: 60000 }
+  const subagents = { async startActivation(spec) {
+    const model = spec.request.agentOptions.model
+    calls.push('child-' + model)
+    if (model === 'old') await gate.promise
+    throw new Error('fixture unavailable')
+  } }
+  const { pre, session } = setup('', config, makeSession(), options => (async function* () {
+    calls.push('fallback-' + options.model)
+    yield { type: 'text-delta', index: 0, text: JSON.stringify({ decision: options.model === 'old' ? 'allow' : 'deny' }) }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), subagents)
+  const check = id => pre(makeExec(session, ESCALATION_ARGS, id), allowNext)
+  const old = check('old')
+  await tick()
+  config.reviewerModel = 'new'
+  assert.equal((await check('new')).kind, 'deny')
+  gate.resolve()
+  assert.equal((await old).kind, 'allow')
+  assert.equal((await check('new-again')).kind, 'deny')
+  assert.deepEqual(calls, ['child-old', 'child-new', 'fallback-new', 'fallback-old'])
+})
+
+test('same route retains its original TTL without extending it on hit', async t => {
+  let now = 100
+  t.mock.method(Date, 'now', () => now)
+  const { pre, session, llmCalls } = setup('{"decision":"allow"}', { verdictCacheTtlMs: 50 })
+  for (const value of [100, 149, 150]) {
+    now = value
+    await pre(makeExec(session, ESCALATION_ARGS, 'ttl-' + now), allowNext)
+  }
+  assert.equal(llmCalls(), 2)
+})
+
 test('hands the turn to the human after maxReviewsPerTurn', async () => {
   const { pre, llmCalls } = setup('{"decision":"allow","riskLevel":"low"}', {
     verdictCacheTtlMs: 0,
@@ -373,6 +453,141 @@ test('fails closed when the reviewer times out', async () => {
   const decision = await pre(makeExec(makeSession(), ESCALATION_ARGS), allowNext)
   assert.equal(decision.kind, 'deny')
   assert.equal(decision.info.code, 'AUTO_REVIEW_FAILED')
+})
+
+const completedReview = { stopReason: 'completed', structured: { decision: 'allow', riskLevel: 'low' } }
+for (const phase of ['startup', 'result', 'cleanup', 'model', 'cwd']) {
+  test('deadline bounds an uncooperative ' + phase + ' and ignores late work', { timeout: 1500 }, async () => {
+    const late = Promise.withResolvers()
+    let disposed = 0, observed, fallback = 0
+    const child = {
+      childId: 'synthetic-review',
+      result: phase === 'result' ? late.promise : Promise.resolve(completedReview),
+      async dispose() { disposed++; if (phase === 'cleanup') await late.promise },
+    }
+    const subagents = { startActivation(spec) {
+      observed = spec.signal
+      return phase === 'startup' ? late.promise : child
+    } }
+    const { pre, approve, ctx, session } = setup('', {
+      reviewerSubagent: phase !== 'model', reviewerTimeoutMs: 40,
+    }, makeSession(), options => (async function* () {
+      fallback++
+      observed = options.signal
+      await late.promise
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })(), subagents)
+    if (phase === 'cwd') ctx.workingDirectory.ensure = (_, signal) => { observed = signal; return late.promise }
+    const exec = makeExec(session, ESCALATION_ARGS)
+    const start = performance.now()
+    const decision = await pre(exec, allowNext)
+    assert.ok(performance.now() - start < 500)
+    assert.equal(decision.info.code, 'AUTO_REVIEW_FAILED')
+    assert.match(decision.reason, /timed out/)
+    assert.equal(observed.aborted, true)
+    assert.equal(getEventListeners(exec.signal, 'abort').length, 0)
+    assert.equal(getEventListeners(observed, 'abort').length, 0)
+    if (phase === 'startup') {
+      child.result = Promise.reject(new Error('late activation failure'))
+      late.resolve(child)
+    } else if (phase === 'cleanup' || phase === 'model') late.reject(new Error('late failure'))
+    else late.resolve(completedReview)
+    await tick()
+    assert.equal(disposed, ['model', 'cwd'].includes(phase) ? 0 : 1)
+    assert.equal(fallback, phase === 'model' ? 1 : 0)
+    assert.equal(await approve({ agent: exec.agent, callId: exec.callId }, unavailableNext), 'unavailable')
+  })
+}
+
+test('late startup and pending cleanup keep the original read-only guard', { timeout: 1500 }, async () => {
+  const start = Promise.withResolvers()
+  const cleanup = Promise.withResolvers()
+  const abort = new AbortController()
+  let prompt
+  const subagents = { startActivation(spec) {
+    prompt = spec.request.prompt
+    return start.promise
+  } }
+  const { pre, session, llmCalls } = setup('', {}, makeSession(), undefined, subagents)
+  const pending = pre({ ...makeExec(session, ESCALATION_ARGS), signal: abort.signal }, allowNext)
+  await tick()
+  abort.abort()
+  assert.equal((await pending).kind, 'deny')
+  const events = [{ type: 'user/message', data: { source: { kind: 'user' }, content: prompt } }]
+  const childSession = { ...makeSession(events, 'better-auto-review-readonly'), id: 'late-review' }
+  const write = makeExec(childSession, {}, 'late-write')
+  assert.equal((await pre(write, allowNext)).info.code, 'AUTO_REVIEW_READ_ONLY')
+  start.resolve({ childId: childSession.id, result: Promise.resolve(completedReview), dispose: () => cleanup.promise })
+  await tick()
+  events.length = 0
+  assert.equal((await pre(write, allowNext)).info.code, 'AUTO_REVIEW_READ_ONLY')
+  cleanup.resolve()
+  await tick()
+  assert.equal(llmCalls(), 0)
+})
+
+test('quick failure may fall back once within the original deadline', async () => {
+  let signal
+  const subagents = { async startActivation(spec) { signal = spec.signal; throw new Error('unavailable') } }
+  const { pre, ctx, session, llmCalls } = setup('{"decision":"allow"}', { reviewerTimeoutMs: 400 }, makeSession(), undefined, subagents)
+  const exec = makeExec(session, ESCALATION_ARGS)
+  assert.equal((await pre(exec, allowNext)).kind, 'allow')
+  assert.equal(llmCalls(), 1)
+  assert.equal(ctx.log.find(([kind]) => kind === 'llm')[3].signal, signal)
+  assert.equal(getEventListeners(exec.signal, 'abort').length, 0)
+})
+
+test('slow failure and hanging fallback share a single budget', { timeout: 1500 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let initial, fallback, elapsed = 0
+  t.mock.method(performance, 'now', () => elapsed)
+  const gate = Promise.withResolvers()
+  const subagents = { async startActivation(spec) {
+    initial = spec.signal
+    await gate.promise
+    throw new Error('unavailable')
+  } }
+  const { pre, session } = setup('', { reviewerTimeoutMs: 160, onError: 'ask' }, makeSession(), options => (async function* () {
+    fallback = options.signal
+    await new Promise(() => {})
+  })(), subagents)
+  const pending = pre(makeExec(session, ESCALATION_ARGS), allowNext)
+  await tick()
+  elapsed = 120
+  t.mock.timers.tick(120)
+  gate.resolve()
+  await tick()
+  assert.equal(fallback, initial)
+  assert.equal(fallback.aborted, false)
+  elapsed = 160
+  t.mock.timers.tick(40)
+  assert.equal(fallback.aborted, true)
+  assert.equal((await pending).kind, 'ask')
+})
+
+test('cancellation before or during activation suppresses fallback and late permits', { timeout: 1500 }, async () => {
+  for (const during of [false, true]) {
+    const abort = new AbortController()
+    const gate = Promise.withResolvers()
+    let starts = 0
+    const { pre, session, approve, llmCalls } = setup('{"decision":"allow"}', { reviewerTimeoutMs: 10000 },
+      makeSession(), undefined, { startActivation() { starts++; return gate.promise } })
+    const exec = { ...makeExec(session, ESCALATION_ARGS), signal: abort.signal }
+    if (!during) abort.abort()
+    const pending = pre(exec, allowNext)
+    await tick()
+    if (during) abort.abort()
+    const result = await pending
+    gate.reject(new Error('late start rejection'))
+    if (!during) await gate.promise.catch(() => {})
+    await tick()
+    assert.equal(result.kind, 'deny')
+    assert.match(result.reason, /cancelled/)
+    assert.equal(starts, Number(during))
+    assert.equal(llmCalls(), 0)
+    assert.equal(getEventListeners(exec.signal, 'abort').length, 0)
+    assert.equal(await approve({ agent: exec.agent, callId: exec.callId }, unavailableNext), 'unavailable')
+  }
 })
 
 test('ignores sessions that are not on the auto-mode preset', async () => {

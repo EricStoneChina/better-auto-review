@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog, and the project aims to follow Semantic Versioning.
 
+## [0.1.6] - 2026-12-26
+
+### Fixed
+
+- Reviewer startup, results, cleanup and fallback now share one timeout. Cancellation stops further review attempts and late results cannot grant approval.
+- Cached verdicts follow the effective provider, model, reasoning effort and reviewer mode. A fallback keeps the route chosen for its original request.
+
 ## [0.1.5] - 2026-11-19
 
 ### Added
